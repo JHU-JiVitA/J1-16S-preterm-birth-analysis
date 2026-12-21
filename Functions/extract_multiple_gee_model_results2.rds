@@ -1,0 +1,233 @@
+extract_multiple_gee_results <- function(
+    model.data,       # data frame used to fit the model
+    outcome,          # string: name of outcome variable e.g. "preterm2"
+    cluster_id,       # string: name of clustering variable e.g. "sectorid"
+    exposure,         # character vector: exposure variables to extract results for
+    numeric.vars,     # character vector: names of continuous variables
+    covars,           # character vector: covariate names to include in all models
+    model.list = NULL, # named list of additional covariate sets for sensitivity analysis
+                       # if NULL, a single model is fit with just exposure + covars
+    family = poisson(link = 'log'),
+    corstr = 'Exchangeable',
+    maxit = 1000,
+    p_adjust_method = "holm",
+    table_prefix = NULL  # optional string e.g. "Early" to prefix column names
+) {
+  
+  # ── Helper: extract results from a single fitted model ────────────────────
+  extract_single_model <- function(model, model.data, outcome, exposure, numeric.vars) {
+    
+    results <- data.frame()
+    if(!is.null(model.list)) results["A","Variable"]=ifelse(length(m)>1,paste0("Additional covariates are: ",paste0(as.character(sapply(model.data[,m],label)),collapse=", ")),paste0("Additional covariates are: ",label(model.data[,m])))
+
+    for (v in exposure) {
+      
+      # Grab variable label (Hmisc style)
+      lab <- label(model.data[[v]])
+      
+      # Drop empty factor levels if any
+      if (any(table(model.data[[v]]) == 0)) {
+        model.data[[v]] <- droplevels(model.data[[v]])
+      }
+      
+      # Set label, use variable name if label is empty
+      if (lab == "") {
+        label(model.data[[v]]) <- v
+      } else {
+        label(model.data[[v]]) <- lab
+      }
+      
+      var_label <- label(model.data[[v]])
+      
+      # ── Ordered or unordered factor ────────────────────────────────────────
+      if (is.ordered(model.data[[v]]) | is.factor(model.data[[v]])) {
+        
+        Ns  <- table(model$model[, v], model$model[, outcome])
+        ref <- levels(model.data[[v]])[1]
+        
+        # Header row (variable label)
+        header_key <- paste0(var_label, " : ", "0")
+        results[header_key, "Variable"] <- var_label
+        
+        # Reference level row
+        ref_key <- paste0(var_label, " : ", which(levels(model.data[[v]]) == ref))
+        results[ref_key, "Variable"] <- ref
+        results[ref_key, "N"] <- paste0(Ns[ref, "1"], "/", sum(Ns[ref, ]))
+        
+        # Non-reference levels
+        for (l in levels(model.data[[v]])[-1]) {
+          
+          risk.name <- paste0(v, l)
+          beta      <- model$coefficients[risk.name, ]
+          lower.CI  <- confint(model)[risk.name, 1]
+          upper.CI  <- confint(model)[risk.name, 2]
+          p         <- as.numeric(summary(model)$coefficients[risk.name, "Pr(>|z|)"])
+          
+          level_key <- paste0(var_label, " : ", which(levels(model.data[[v]]) == l))
+          
+          results[level_key, "Variable"] <- l
+          results[level_key, "N"] <- paste0(Ns[l, "1"], "/", sum(Ns[l, ]))
+          results[level_key, "aRR(95%CI)"] <-
+            paste0(sprintf('%.2f', exp(beta)),
+                   "(", sprintf('%.2f', exp(lower.CI)),
+                   ",", sprintf('%.2f', exp(upper.CI)), ")")
+          results[level_key, "pvalue"] <- p
+        }
+        
+      # ── Continuous variable ──────────────────────────────────────────────
+      } else if (v %in% numeric.vars) {
+        
+        beta     <- model$coefficients[v, ]
+        lower.CI <- confint(model)[v, 1]
+        upper.CI <- confint(model)[v, 2]
+        p        <- as.numeric(summary(model)$coefficients[v, "Pr(>|z|)"])
+        Ns       <- length(model$y)
+        
+        results[v, "Variable"]   <- var_label
+        results[v, "N"]          <- Ns
+        results[v, "aRR(95%CI)"] <-
+          paste0(sprintf('%.2f', exp(beta)),
+                 "(", sprintf('%.2f', exp(lower.CI)),
+                 ",", sprintf('%.2f', exp(upper.CI)), ")")
+        results[v, "pvalue"] <- p
+        
+      # ── Binary (0/1) variable ──────────────────────────────────────────────
+      } else {
+        
+        beta     <- model$coefficients[v, ]
+        lower.CI <- confint(model)[v, 1]
+        upper.CI <- confint(model)[v, 2]
+        p        <- as.numeric(summary(model)$coefficients[v, "Pr(>|z|)"])
+        Ns       <- table(model$model[, v], model$model[, outcome])
+        
+        key0 <- paste(v, ": 0")
+        key1 <- paste(v, ": 1")
+        
+        results[key0, "Variable"] <- var_label
+        results[key0, "N"] <- paste0(Ns["0", "1"], "/", sum(Ns["0", ]))
+        
+        results[key1, "Variable"]    <- "Yes"
+        results[key1, "N"] <- paste0(Ns["1", "1"], "/", sum(Ns["1", ]))
+        results[key1, "aRR(95%CI)"] <-
+          paste0(sprintf('%.2f', exp(beta)),
+                 "(", sprintf('%.2f', exp(lower.CI)),
+                 ",", sprintf('%.2f', exp(upper.CI)), ")")
+        results[key1, "pvalue"] <- p
+      }
+    } # end exposure loop
+    
+    return(results)
+  }
+  
+  # ── Helper: polish a single results table ─────────────────────────────────
+  polish_results <- function(results, p_adjust_method) {
+    
+    # p-value adjustment (computed but not added as column)
+    p_adjust <- p.adjust(as.numeric(results$pvalue),
+                          method = p_adjust_method) < 0.05
+    
+    # Format p-values
+    results$pvalue <- ifelse(
+      is.na(results$pvalue), NA,
+      ifelse(as.numeric(results$pvalue) < 0.001, "<0.001",
+             sprintf('%.3f', as.numeric(results$pvalue)))
+    )
+    results$pvalue[results$pvalue == "0.000"] <- "<0.001"
+    
+    # Column ordering
+    results <- results[, c("Variable", "N", "aRR(95%CI)", "pvalue")]
+    
+    # Remove rows that are entirely NA
+    results <- results[which(apply(results, 1, function(x) any(!is.na(x)))), ]
+    
+    results$index <- rownames(results)
+    results <- results[order(results$index), ]
+    
+    return(results)
+  }
+  
+  # ── Helper: apply table prefix to column names ────────────────────────────
+  apply_prefix <- function(results, prefix) {
+    if (!is.null(prefix)) {
+      names(results) <- c("Variable",
+                           paste(prefix, ": N"),
+                           paste(prefix, ": aRR(95%CI)"),
+                           paste(prefix, ": pvalue"),
+                           "index")
+    }
+    return(results)
+  }
+  
+  # ══ Single model (no model.list) ══════════════════════════════════════════
+  if (is.null(model.list)) {
+    
+    eqn <- paste0(outcome, "~",
+                  paste(c(exposure, covars), collapse = "+"))
+    
+    model <- try(
+      glmgee(
+        as.formula(eqn),
+        data   = model.data[,c(outcome,exposure,covars,cluster_id)],
+        id     = model.data[[cluster_id]],
+        family = family,
+        corstr = corstr,
+        maxit  = maxit
+      )
+    )
+    
+    if (inherits(model, "try-error")) {
+      message("Model failed to converge")
+      return(NULL)
+    }
+    
+    results <- extract_single_model(model, model.data, outcome, exposure, numeric.vars)
+    results <- polish_results(results, p_adjust_method)
+    results <- apply_prefix(results, table_prefix)
+    
+    return(results)
+    
+  # ══ Multiple models (sensitivity analysis) ════════════════════════════════
+  } else {
+    
+    stacked.results <- data.frame()
+    
+    for (m in model.list) {
+      
+      eqn <- paste0(outcome, "~",
+                    paste(c(exposure, covars, m), collapse = "+"))
+      
+      model <- try(
+        glmgee(
+          as.formula(eqn),
+          data   = model.data[,c(outcome,exposure,covars,cluster_id,m)],
+          id     = model.data[[cluster_id]],
+          family = family,
+          corstr = corstr,
+          maxit  = maxit
+        )
+      )
+      
+      if (inherits(model, "try-error")) {
+        message("Model failed for additional covariates: ", paste(m, collapse = ", "))
+        next
+      }
+      
+      results <- extract_single_model(model, model.data, outcome, exposure, numeric.vars)
+      results <- polish_results(results, p_adjust_method)
+         
+      results <- apply_prefix(results, table_prefix)
+      
+      # Add model descriptor
+      model_label <- ifelse(
+        length(m) > 1,
+        paste0("Additional covariates are: ", paste(sapply(model.data[, m, drop = FALSE], label), collapse = ", ")),
+        paste0("Additional covariates are: ", label(model.data[[m]]))
+      )
+      results$Model <- model_label
+
+      stacked.results <- rbind(stacked.results, results)
+    }
+    
+    return(stacked.results)
+  }
+}

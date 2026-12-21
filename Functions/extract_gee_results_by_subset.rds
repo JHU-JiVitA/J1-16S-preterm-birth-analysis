@@ -1,0 +1,185 @@
+extract_gee_results_by_subset <- function(
+    dataset,          # your analytic dataset
+    outcome,          # string: name of outcome variable e.g. "preterm2"
+    cluster_id,       # string: name of clustering variable e.g. "sectorid"
+    all.vars,         # character vector: all model variables (exposure + covariates)
+    exposure,         # character vector: exposure variables to extract results for
+    numeric.vars,     # character vector: names of continuous variables
+    subset_var,       # string: name of the variable to subset by e.g. "visit"
+    subgroups,        # character vector: subgroup levels e.g. c("Early pregnancy","Late pregnancy")
+    family = poisson(link = 'log'),
+    corstr = 'Exchangeable',
+    maxit = 1000
+) {
+  
+  results.merged <- data.frame("index" = NA)
+  
+  for (s in subgroups) {
+    
+    # ── 1. Subset and fit model ──────────────────────────────────────────────
+    keep_vars <- c(outcome, cluster_id, all.vars)
+    model.data <- na.omit(
+      subset(dataset,
+             dataset[[subset_var]] == s,
+             select = which(names(dataset) %in% keep_vars))
+    )
+    
+    equation <- paste0(outcome, "~", paste(all.vars, collapse = "+"))
+    
+    model <- try(
+      glmgee(
+        as.formula(equation),
+        data    = model.data,
+        id      = model.data[[cluster_id]],
+        family  = family,
+        corstr  = corstr,
+        maxit   = maxit
+      )
+    )
+    
+    if (inherits(model, "try-error")) {
+      message("Model failed for subgroup: ", s)
+      next
+    }
+    
+    # ── 2. Build results table for this subgroup ─────────────────────────────
+    results.new <- data.frame()
+    
+    for (v in exposure) {
+      
+      # Grab variable label (Hmisc style)
+      lab <- label(model.data[[v]])
+      
+      # Drop empty factor levels if any
+      if (any(table(model.data[[v]]) == 0)) {
+        model.data[[v]] <- droplevels(model.data[[v]])
+      }
+      label(model.data[[v]]) <- lab
+      
+      var_label <- label(model.data[[v]])
+      
+      # ── Ordered or unordered factor ────────────────────────────────────────
+      if (is.ordered(model.data[[v]]) | is.factor(model.data[[v]])) {
+        
+        Ns  <- table(model$model[, v], model$model[, outcome])
+        ref <- levels(model.data[[v]])[1]
+        
+        # Header row (variable label)
+        header_key <- paste0(var_label, " : ", "0")
+        results.new[header_key, "Variable"] <- var_label
+        
+        # Reference level row
+        ref_key <- paste0(var_label, " : ", which(levels(model.data[[v]]) == ref))
+        results.new[ref_key, "Variable"] <- ref
+        results.new[ref_key, paste0("(N=", sum(Ns), ")")] <-
+          paste0(Ns[ref, "1"], "/", sum(Ns[ref, ]))
+        
+        # Non-reference levels
+        for (l in levels(model.data[[v]])[-1]) {
+          
+          risk.name <- paste0(v, l)
+          beta      <- model$coefficients[risk.name, ]
+          lower.CI  <- confint(model)[risk.name, 1]
+          upper.CI  <- confint(model)[risk.name, 2]
+          p         <- as.numeric(summary(model)$coefficient[risk.name, "Pr(>|z|)"])
+          
+          level_key <- paste0(var_label, " : ", which(levels(model.data[[v]]) == l))
+          
+          results.new[level_key, "Variable"] <- l
+          results.new[level_key, paste0("(N=", sum(Ns), ")")] <-
+            paste0(Ns[l, "1"], "/", sum(Ns[l, ]))
+          results.new[level_key, "aRR(95%CI)"] <-
+            paste0(sprintf('%.2f', exp(beta)),
+                   "(", sprintf('%.2f', exp(lower.CI)),
+                   ",", sprintf('%.2f', exp(upper.CI)), ")")
+          results.new[level_key, "pvalue"] <- sprintf('%.3f', p)
+        }
+        
+      # ── Continuous variable ────────────────────────────────────────────────
+      } else if (v %in% numeric.vars) {
+        
+        beta     <- model$coefficients[v, ]
+        lower.CI <- confint(model)[v, 1]
+        upper.CI <- confint(model)[v, 2]
+        p        <- as.numeric(summary(model)$coefficient[v, "Pr(>|z|)"])
+        Ns       <- length(model$y)
+	n  <- table(model$model[, outcome])["1"]
+
+        
+        results.new[v, "Variable"] <- var_label
+        results.new[v, paste0("(N=", sum(Ns), ")")] <-  paste0(n, "/", Ns)
+        results.new[v, "aRR(95%CI)"] <-
+          paste0(sprintf('%.2f', exp(beta)),
+                 "(", sprintf('%.2f', exp(lower.CI)),
+                 ",", sprintf('%.2f', exp(upper.CI)), ")")
+        results.new[v, "pvalue"] <- sprintf('%.3f', p)
+        
+      # ── Binary (0/1) variable ──────────────────────────────────────────────
+      } else {
+        
+        beta     <- model$coefficients[v, ]
+        lower.CI <- confint(model)[v, 1]
+        upper.CI <- confint(model)[v, 2]
+        p        <- as.numeric(summary(model)$coefficient[v, "Pr(>|z|)"])
+        Ns       <- table(model$model[, v], model$model[, outcome])
+        
+        key0 <- paste(v, ": 0")
+        key1 <- paste(v, ": 1")
+        
+        results.new[key0, "Variable"] <- var_label
+        results.new[key0, paste0("(N=", sum(Ns), ")")] <-
+          paste0(Ns["0", "1"], "/", sum(Ns["0", ]))
+        
+        results.new[key1, "Variable"] <- "Yes"
+        results.new[key1, paste0("(N=", sum(Ns), ")")] <-
+          paste0(Ns["1", "1"], "/", sum(Ns["1", ]))
+        results.new[key1, "aRR(95%CI)"] <-
+          paste0(sprintf('%.2f', exp(beta)),
+                 "(", sprintf('%.2f', exp(lower.CI)),
+                 ",", sprintf('%.2f', exp(upper.CI)), ")")
+        results.new[key1, "pvalue"] <- sprintf('%.3f', p)
+      }
+    } # end exposure loop
+    
+    # ── 3. Polish and merge this subgroup's table ────────────────────────────
+    results.new$pvalue[results.new$pvalue == "0.000"] <- "<0.001"
+    
+    N_col <- grep("^\\(N=", names(results.new), value = TRUE)
+    results.new <- results.new[, c("Variable", N_col, "aRR(95%CI)", "pvalue")]
+    names(results.new) <- c("Variable",
+                             paste(s, ":", N_col),
+                             paste(s, ": aRR(95%CI)"),
+                             paste(s, ": pvalue"))
+    
+    results.new$index <- rownames(results.new)
+    results.new       <- results.new[order(results.new$index), ]
+    
+    results.merged <- merge(results.merged, results.new, by = "index", all = TRUE)
+    
+    # Consolidate Variable columns into one after each merge
+    if ("Variable.x" %in% names(results.merged)) {
+      results.merged$Variable <- ifelse(is.na(results.merged$Variable.x),
+                                        results.merged$Variable.y,
+                                        results.merged$Variable.x)
+      results.merged$Variable.x <- NULL
+      results.merged$Variable.y <- NULL
+    }
+    
+  } # end subgroup loop
+  
+  # ── 4. Final cleanup ───────────────────────────────────────────────────────
+  results.merged <- results.merged[order(results.merged$index), ]
+  rownames(results.merged) <- seq_len(nrow(results.merged))
+  
+  results.merged <- subset(results.merged, select = -index)
+  
+  # Move Variable to front
+  results.merged <- results.merged[, c("Variable", setdiff(names(results.merged), "Variable"))]
+  
+  # Remove rows that are entirely NA
+  results.merged <- results.merged[
+    !apply(results.merged, 1, function(x) all(is.na(x))), 
+  ]
+  
+  return(results.merged)
+}
